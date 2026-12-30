@@ -1,9 +1,13 @@
 import {
-  cityByArea,
+  addressRegion,
   cityCenters,
   cityLabel,
-  hasCityArea,
+  coastalRegion,
+  districtForRoute,
+  districtFromAddress,
   knownCityKey,
+  regionAnchor,
+  type District,
 } from '../static/cityCenters';
 import gcoord from 'gcoord';
 import { WebMercatorViewport } from '@math.gl/web-mercator';
@@ -49,7 +53,7 @@ interface CachedRunGeo {
   maxLat: number;
   center: Coordinate | null;
   indoor: boolean;
-  areaKey?: string;
+  district?: District | null;
 }
 
 const runGeoCache = new WeakMap<Activity, CachedRunGeo>();
@@ -412,6 +416,9 @@ const PROVINCE_RE = /(省|自治区)$/;
 
 const locationFields = [
   'city',
+  'city_district',
+  'suburb',
+  'region',
   'municipality',
   'district',
   'county',
@@ -562,11 +569,7 @@ const getCityResolutionContext = (
     );
     if (!center || !key) continue;
     const reference = cityCenters.get(key);
-    if (hasCityArea(key)) {
-      if (cityByArea(center) !== key) continue;
-    } else if (reference && distanceKm(center, reference) > 60) {
-      continue;
-    }
+    if (reference && distanceKm(center, reference) > 60) continue;
     let list = outdoorByCity.get(key);
     if (!list) {
       list = [];
@@ -610,8 +613,6 @@ const findNearestCityKey = (
       // 一度纬差约 111 公里，先跳过明显超出搜索范围的城市。
       const minKm = Math.abs(center[1] - coord[1]) * 111;
       if (minKm > radius || minKm >= bestDist) continue;
-      // 有边界的城市已单独判断，不能靠距离把市外的轨迹再吸入。
-      if (hasCityArea(key)) continue;
       const d = distanceKm(coord, center);
       if (d <= radius && d < bestDist) {
         bestDist = d;
@@ -628,8 +629,7 @@ const findNearestCityKey = (
 const resolveCityKeyForRun = (
   run: Activity,
   coord: Coordinate | null,
-  ctx: CityResolutionContext,
-  areaKey: string
+  ctx: CityResolutionContext
 ): string => {
   const loc = run.location_country || '';
   const explicit = resolveExplicitCityKey(
@@ -638,7 +638,6 @@ const resolveCityKeyForRun = (
     ctx.explicitKeyCache
   );
   if (explicit) return explicit;
-  if (areaKey) return areaKey;
 
   const nearest = findNearestCityKey(coord, ctx.anchors);
   if (nearest) return nearest;
@@ -665,6 +664,9 @@ const formatCityLabel = (key: string): string => {
 export interface CityClusterGroup {
   center: Coordinate;
   city: string;
+  districtCode?: string;
+  districtName?: string;
+  parentName?: string;
   firstVisit: string;
   runs: Activity[];
   trackRuns: Activity[];
@@ -692,14 +694,41 @@ export const groupRunsByCityAnchor = (
     const gps = geo.center;
     // 部分历史记录只有预存的中心坐标。可用它识别城市，但不生成虚假轨迹。
     const location =
-      gps ?? (NEED_FIX_MAP ? null : historicalCenters.get(run) ?? null);
-    const areaKey = gps
-      ? (geo.areaKey ??= cityByArea(gps, geo.coords))
-      : cityByArea(location);
-    const key = resolveCityKeyForRun(run, location, ctx, areaKey);
-    const cityCenter = cityCenters.get(key);
-    const reference = ctx.anchors.get(key) ?? cityCenter;
-    const center = reference ?? location;
+      gps ?? (NEED_FIX_MAP ? null : (historicalCenters.get(run) ?? null));
+    if (geo.district === undefined) {
+      geo.district = districtForRoute(location, geo.coords) ?? null;
+    }
+    const spatial = geo.district ?? undefined;
+    const parts = splitLocation(run.location_country || '');
+    const region =
+      addressRegion(parts) || (!spatial ? coastalRegion(location) : '');
+    const named = districtFromAddress(parts, spatial);
+    // 同一次跨区活动只计一次。优先采用轨迹多数点，缺少轨迹时使用地址。
+    // 明确写有港澳或境外国家的记录不回退到邻近的内地城市。
+    const regionConflict = !!region && !!spatial && spatial.province !== region;
+    const writtenCity = namedCityKey(parts);
+    const cityRef = cityCenters.get(writtenCity);
+    const reused = !!(
+      spatial &&
+      location &&
+      cityRef &&
+      !/^81|^82|^MY-|^SG$/.test(spatial.code) &&
+      spatial.parent !== writtenCity &&
+      spatial.name !== writtenCity &&
+      distanceKm(location, cityRef) > 60
+    );
+    const district = regionConflict || reused ? named : (spatial ?? named);
+    const fallbackKey = district
+      ? ''
+      : region || resolveCityKeyForRun(run, location, ctx);
+    const key = district ? 'district:' + district.code : fallbackKey;
+    const cityCenter = cityCenters.get(fallbackKey);
+    const reference =
+      district?.center ?? ctx.anchors.get(fallbackKey) ?? cityCenter;
+    const center =
+      region && !district
+        ? (location ?? regionAnchor(region))
+        : (reference ?? location);
     if (!center) continue;
 
     let group = key
@@ -707,7 +736,14 @@ export const groupRunsByCityAnchor = (
       : unnamed.find((other) => distanceKm(other.center, center) <= 30);
     if (!group) {
       group = {
-        city: formatCityLabel(key),
+        city: district?.label ?? formatCityLabel(fallbackKey),
+        ...(district
+          ? {
+              districtCode: district.code,
+              districtName: district.name,
+              parentName: district.parent,
+            }
+          : {}),
         center,
         firstVisit: run.start_date_local,
         runs: [],
@@ -722,10 +758,13 @@ export const groupRunsByCityAnchor = (
     // Count distance even when the route is missing or belongs elsewhere.
     // Never translate an unrelated route onto the city's coordinates.
     if (gps) {
-      // 市内的远郊路线也要绘制。对其他城市沿用原来的轨迹校验。
-      const valid = hasCityArea(key)
-        ? areaKey === key
-        : !reference ||
+      // 区县边界已匹配的轨迹不再受距离市中心 60 公里的限制。
+      const valid = district
+        ? spatial
+          ? spatial.code === district.code
+          : distanceKm(gps, district.center) <= 60
+        : !!region ||
+          !reference ||
           distanceKm(gps, reference) <= 60 ||
           (cityCenter && distanceKm(gps, cityCenter) <= 60);
       if (valid) group.trackRuns.push(run);
@@ -750,10 +789,7 @@ export const groupRunsByCityAnchor = (
         ...group,
         center,
         view: group.trackRuns.length
-          ? fitMapView(
-              geoJsonForRuns(group.trackRuns),
-              hasCityArea(knownCityKey(group.city))
-            )
+          ? fitMapView(geoJsonForRuns(group.trackRuns), !!group.districtCode)
           : { longitude: center[0], latitude: center[1], zoom: 10 },
       };
     })
@@ -799,7 +835,7 @@ const fitMapView = (
     }
     maxZoom = 13;
   } else {
-    // 单城视图内的轨迹已做过边界校验，把远离主城区的少量轨迹一并纳入。
+    // 区县视图内的轨迹已做过边界校验，把远离主城区的少量轨迹一并纳入。
     for (const m of metas) {
       minLng = Math.min(minLng, m.minX);
       maxLng = Math.max(maxLng, m.maxX);
