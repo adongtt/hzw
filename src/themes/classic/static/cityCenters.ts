@@ -305,3 +305,33 @@ export const cityCenters = new Map<string, [number, number]>([
   ['竹田市', [131.4, 32.967]],
   ['日出町', [131.53, 33.371]],
 ]);
+
+// “成都”“昌都”的“都”是地名的一部分，只对东京都去掉行政后缀。
+export function cityLabel(key: string): string {
+  if (key === '东京都' || key === '東京都') return '东京';
+  return key.replace(/(特别行政区|市)$/, '');
+}
+
+// 别名和坐标分开存放，避免 GPS 查找时重复计算同一城市。
+const cityAliases = new Map<string, string>();
+for (const key of cityCenters.keys()) {
+  cityAliases.set(cityLabel(key), key);
+}
+cityAliases.set('東京', '东京都');
+cityAliases.set('東京都', '东京都');
+
+/** 统一“杭州”“杭州市”“浙江省杭州市西湖区”等写法。 */
+export function knownCityKey(part: string): string {
+  const name = part
+    .trim()
+    .replace(/^(?:中华人民共和国|中国)/, '')
+    .replace(/^[\u3400-\u9fff]{2,8}?(?:省|自治区)/, '');
+  if (cityCenters.has(name)) return name;
+  const alias = cityAliases.get(name);
+  if (alias) return alias;
+
+  // 只接受地址开头的完整市名，避免把“南京路”识别为南京。
+  const prefix = name.match(/^(东京都|東京都|.{2,}?市)/)?.[1];
+  if (!prefix) return '';
+  return cityCenters.has(prefix) ? prefix : cityAliases.get(prefix) ?? '';
+}
