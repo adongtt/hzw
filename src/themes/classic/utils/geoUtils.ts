@@ -588,7 +588,7 @@ const resolveCityKeyForRun = (
 };
 
 const formatCityLabel = (key: string): string => {
-  if (!key) return '地点';
+  if (!key) return '地方';
   return key.replace(/(特别行政区|市|都)$/, '');
 };
 
