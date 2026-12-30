@@ -1,4 +1,4 @@
-import { cityCenters } from '../static/cityCenters';
+import { cityCenters, cityLabel, knownCityKey } from '../static/cityCenters';
 import gcoord from 'gcoord';
 import { WebMercatorViewport } from '@math.gl/web-mercator';
 import type { FeatureCollection, LineString, Point, Feature } from 'geojson';
@@ -403,6 +403,55 @@ const JAPAN_METRO_RE = /(都|府)(\/|$)/;
 const ADMIN_DISTRICT_RE = /(区|县|旗)$/;
 const PROVINCE_RE = /(省|自治区)$/;
 
+const locationFields = [
+  'city',
+  'municipality',
+  'district',
+  'county',
+  'town',
+  'province',
+  'state',
+  'country',
+] as const;
+
+function splitLocation(loc: string): string[] {
+  const text = loc.trim();
+  let parts: string[];
+  if (text.startsWith('{')) {
+    // 兼容 JSON 和旧记录里的 Python 字典字符串，不执行输入内容。
+    let fields: Record<string, unknown>;
+    try {
+      fields = JSON.parse(text);
+    } catch {
+      fields = {};
+      const field = /'([a-z_]+)'\s*:\s*'([^']*)'/g;
+      let match: RegExpExecArray | null;
+      while ((match = field.exec(text)) !== null) {
+        fields[match[1]] = match[2];
+      }
+    }
+    parts = locationFields
+      .map((key) => fields[key])
+      .filter((value): value is string => typeof value === 'string');
+  } else {
+    parts = text.split(/[,，]/);
+  }
+  return parts
+    .map((part) => part.trim())
+    .filter((part) => part !== '' && !/^(none|null|undefined)$/i.test(part));
+}
+
+function namedCityKey(parts: string[]): string {
+  // 先取明确的行政地名，再尝试简称。未知的城市仍可按原名分组。
+  const full = parts.find((part) => EXPLICIT_CITY_RE.test(part));
+  if (full) return knownCityKey(full) || full;
+  for (const part of parts) {
+    const known = knownCityKey(part);
+    if (known) return known;
+  }
+  return '';
+}
+
 interface CityResolutionContext {
   source: Activity[];
   districtToCity: Map<string, string>;
@@ -421,11 +470,8 @@ const resolveExplicitCityKey = (
   const cached = cache.get(loc);
   if (cached !== undefined) return cached;
 
-  const segs = loc
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  let key = segs.find((s) => EXPLICIT_CITY_RE.test(s)) || '';
+  const segs = splitLocation(loc);
+  let key = namedCityKey(segs);
 
   if (!key) {
     const prov = segs.find((s) => PROVINCE_RE.test(s)) || '';
@@ -476,11 +522,8 @@ const getCityResolutionContext = (
   for (let i = 0; i < allActivities.length; i++) {
     const loc = allActivities[i].location_country || '';
     if (!loc) continue;
-    const segs = loc
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const city = segs.find((s) => EXPLICIT_CITY_RE.test(s));
+    const segs = splitLocation(loc);
+    const city = namedCityKey(segs);
     if (!city) continue;
     const prov = segs.find((s) => PROVINCE_RE.test(s)) || '';
     for (let j = 0; j < segs.length; j++) {
@@ -537,19 +580,35 @@ const getCityResolutionContext = (
 
 const findNearestCityKey = (
   coord: Coordinate | null,
-  anchors: Map<string, Coordinate>,
-  maxDistKm = 60
+  anchors: ReadonlyMap<string, Coordinate>
 ): string => {
-  if (!coord) return '';
-  let bestKey = '';
-  let bestDist = maxDistKm;
-  for (const [key, anchor] of anchors) {
-    const d = distanceKm(coord, anchor);
-    if (d <= bestDist) {
-      bestDist = d;
-      bestKey = key;
-    }
+  if (
+    !coord ||
+    !Number.isFinite(coord[0]) ||
+    !Number.isFinite(coord[1]) ||
+    Math.abs(coord[0]) > 180 ||
+    Math.abs(coord[1]) > 90
+  ) {
+    return '';
   }
+
+  let bestKey = '';
+  let bestDist = Infinity;
+  const search = (centers: ReadonlyMap<string, Coordinate>, radius: number) => {
+    for (const [key, center] of centers) {
+      // 一度纬差约 111 公里，先跳过明显超出搜索范围的城市。
+      const minKm = Math.abs(center[1] - coord[1]) * 111;
+      if (minKm > radius || minKm >= bestDist) continue;
+      const d = distanceKm(coord, center);
+      if (d <= radius && d < bestDist) {
+        bestDist = d;
+        bestKey = key;
+      }
+    }
+  };
+  // 首次到访的城市可能紧邻历史城市。比较两者距离，等距时保留历史城市。
+  search(anchors, 60);
+  search(cityCenters, 50);
   return bestKey;
 };
 
@@ -566,14 +625,11 @@ const resolveCityKeyForRun = (
   );
   if (explicit) return explicit;
 
-  const nearest = findNearestCityKey(coord, ctx.anchors, 60);
+  const nearest = findNearestCityKey(coord, ctx.anchors);
   if (nearest) return nearest;
 
   if (!loc) return '';
-  const segs = loc
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const segs = splitLocation(loc);
   const adminFallback = segs.find(
     (s) => /(区|县|旗|町|郡|県|府)$/.test(s) && !STREET_OR_LOCAL_RE.test(s)
   );
@@ -588,8 +644,7 @@ const resolveCityKeyForRun = (
 };
 
 const formatCityLabel = (key: string): string => {
-  if (!key) return '地方';
-  return key.replace(/(特别行政区|市|都)$/, '');
+  return cityLabel(key) || '地方';
 };
 
 export interface CityClusterGroup {
@@ -619,9 +674,13 @@ export const groupRunsByCityAnchor = (
   const unnamed: Omit<CityClusterGroup, 'view'>[] = [];
   for (const run of runs) {
     const { center: gps } = getRunGeo(run);
-    const key = resolveCityKeyForRun(run, gps, ctx);
-    const reference = ctx.anchors.get(key) ?? cityCenters.get(key);
-    const center = reference ?? gps;
+    // 部分历史记录只有预存的中心坐标。可用它识别城市，但不生成虚假轨迹。
+    const location =
+      gps ?? (NEED_FIX_MAP ? null : historicalCenters.get(run) ?? null);
+    const key = resolveCityKeyForRun(run, location, ctx);
+    const cityCenter = cityCenters.get(key);
+    const reference = ctx.anchors.get(key) ?? cityCenter;
+    const center = reference ?? location;
     if (!center) continue;
 
     let group = key
@@ -643,7 +702,12 @@ export const groupRunsByCityAnchor = (
     group.runs.push(run);
     // Count distance even when the route is missing or belongs elsewhere.
     // Never translate an unrelated route onto the city's coordinates.
-    if (gps && (!reference || distanceKm(gps, reference) <= 60)) {
+    if (
+      gps &&
+      (!reference ||
+        distanceKm(gps, reference) <= 60 ||
+        (cityCenter && distanceKm(gps, cityCenter) <= 60))
+    ) {
       group.trackRuns.push(run);
     }
   }
