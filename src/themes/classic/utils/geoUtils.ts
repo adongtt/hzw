@@ -1,4 +1,10 @@
-import { cityCenters, cityLabel, knownCityKey } from '../static/cityCenters';
+import {
+  cityByArea,
+  cityCenters,
+  cityLabel,
+  hasCityArea,
+  knownCityKey,
+} from '../static/cityCenters';
 import gcoord from 'gcoord';
 import { WebMercatorViewport } from '@math.gl/web-mercator';
 import type { FeatureCollection, LineString, Point, Feature } from 'geojson';
@@ -43,6 +49,7 @@ interface CachedRunGeo {
   maxLat: number;
   center: Coordinate | null;
   indoor: boolean;
+  areaKey?: string;
 }
 
 const runGeoCache = new WeakMap<Activity, CachedRunGeo>();
@@ -555,7 +562,11 @@ const getCityResolutionContext = (
     );
     if (!center || !key) continue;
     const reference = cityCenters.get(key);
-    if (reference && distanceKm(center, reference) > 60) continue;
+    if (hasCityArea(key)) {
+      if (cityByArea(center) !== key) continue;
+    } else if (reference && distanceKm(center, reference) > 60) {
+      continue;
+    }
     let list = outdoorByCity.get(key);
     if (!list) {
       list = [];
@@ -599,6 +610,8 @@ const findNearestCityKey = (
       // 一度纬差约 111 公里，先跳过明显超出搜索范围的城市。
       const minKm = Math.abs(center[1] - coord[1]) * 111;
       if (minKm > radius || minKm >= bestDist) continue;
+      // 有边界的城市已单独判断，不能靠距离把市外的轨迹再吸入。
+      if (hasCityArea(key)) continue;
       const d = distanceKm(coord, center);
       if (d <= radius && d < bestDist) {
         bestDist = d;
@@ -615,7 +628,8 @@ const findNearestCityKey = (
 const resolveCityKeyForRun = (
   run: Activity,
   coord: Coordinate | null,
-  ctx: CityResolutionContext
+  ctx: CityResolutionContext,
+  areaKey: string
 ): string => {
   const loc = run.location_country || '';
   const explicit = resolveExplicitCityKey(
@@ -624,6 +638,7 @@ const resolveCityKeyForRun = (
     ctx.explicitKeyCache
   );
   if (explicit) return explicit;
+  if (areaKey) return areaKey;
 
   const nearest = findNearestCityKey(coord, ctx.anchors);
   if (nearest) return nearest;
@@ -673,11 +688,15 @@ export const groupRunsByCityAnchor = (
   const groups = new Map<string, Omit<CityClusterGroup, 'view'>>();
   const unnamed: Omit<CityClusterGroup, 'view'>[] = [];
   for (const run of runs) {
-    const { center: gps } = getRunGeo(run);
+    const geo = getRunGeo(run);
+    const gps = geo.center;
     // 部分历史记录只有预存的中心坐标。可用它识别城市，但不生成虚假轨迹。
     const location =
       gps ?? (NEED_FIX_MAP ? null : historicalCenters.get(run) ?? null);
-    const key = resolveCityKeyForRun(run, location, ctx);
+    const areaKey = gps
+      ? (geo.areaKey ??= cityByArea(gps, geo.coords))
+      : cityByArea(location);
+    const key = resolveCityKeyForRun(run, location, ctx, areaKey);
     const cityCenter = cityCenters.get(key);
     const reference = ctx.anchors.get(key) ?? cityCenter;
     const center = reference ?? location;
@@ -702,13 +721,14 @@ export const groupRunsByCityAnchor = (
     group.runs.push(run);
     // Count distance even when the route is missing or belongs elsewhere.
     // Never translate an unrelated route onto the city's coordinates.
-    if (
-      gps &&
-      (!reference ||
-        distanceKm(gps, reference) <= 60 ||
-        (cityCenter && distanceKm(gps, cityCenter) <= 60))
-    ) {
-      group.trackRuns.push(run);
+    if (gps) {
+      // 市内的远郊路线也要绘制。对其他城市沿用原来的轨迹校验。
+      const valid = hasCityArea(key)
+        ? areaKey === key
+        : !reference ||
+          distanceKm(gps, reference) <= 60 ||
+          (cityCenter && distanceKm(gps, cityCenter) <= 60);
+      if (valid) group.trackRuns.push(run);
     }
   }
 
@@ -730,7 +750,10 @@ export const groupRunsByCityAnchor = (
         ...group,
         center,
         view: group.trackRuns.length
-          ? getBoundsForGeoData(geoJsonForRuns(group.trackRuns))
+          ? fitMapView(
+              geoJsonForRuns(group.trackRuns),
+              hasCityArea(knownCityKey(group.city))
+            )
           : { longitude: center[0], latitude: center[1], zoom: 10 },
       };
     })
@@ -739,6 +762,11 @@ export const groupRunsByCityAnchor = (
 
 export const getBoundsForGeoData = (
   geoData: FeatureCollection<LineString>
+): IViewState => fitMapView(geoData, false);
+
+const fitMapView = (
+  geoData: FeatureCollection<LineString>,
+  includeAll: boolean
 ): IViewState => {
   const { metas, centers } = extractRunPaths(geoData);
   if (!centers.length) {
@@ -757,7 +785,7 @@ export const getBoundsForGeoData = (
   let maxZoom = 17.5;
   const padding = 80;
 
-  if (metas.length > 1) {
+  if (metas.length > 1 && !includeAll) {
     const selected = selectOverviewClusters(centers);
     for (let c = 0; c < selected.length; c++) {
       const indices = selected[c].indices;
@@ -771,11 +799,14 @@ export const getBoundsForGeoData = (
     }
     maxZoom = 13;
   } else {
-    const m = metas[0];
-    minLng = m.minX;
-    maxLng = m.maxX;
-    minLat = m.minY;
-    maxLat = m.maxY;
+    // 单城视图内的轨迹已做过边界校验，把远离主城区的少量轨迹一并纳入。
+    for (const m of metas) {
+      minLng = Math.min(minLng, m.minX);
+      maxLng = Math.max(maxLng, m.maxX);
+      minLat = Math.min(minLat, m.minY);
+      maxLat = Math.max(maxLat, m.maxY);
+    }
+    if (metas.length > 1) maxZoom = 13;
   }
 
   if (minLng === maxLng && minLat === maxLat) {
